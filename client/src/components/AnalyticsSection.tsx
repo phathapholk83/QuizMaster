@@ -1,10 +1,12 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Progress } from "@/components/ui/progress";
-import { BarChart3, Target, Clock, TrendingUp, TrendingDown, Award } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { BarChart3, Target, Clock, TrendingUp, TrendingDown, Award, Download, FileDown } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { apiRequest } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
 
 interface AnalyticsData {
   overallAccuracy: number;
@@ -26,15 +28,156 @@ interface AnalyticsData {
     accuracy: number;
     attempts: number;
   }[];
+  improvementRate: number;
 }
 
-export function AnalyticsSection() {
-  const chartRef = useRef<HTMLCanvasElement>(null);
+// Add proper typing for quiz history data
+interface QuizHistoryItem {
+  sessionId: string;
+  date: string;
+  chapters: string[];
+  score: string;
+  accuracy: number;
+  totalTime: number;
+  questionsAnswered: number;
+  isCompleted: boolean;
+  improvement: number;
+}
 
-  const { data: analytics, isLoading } = useQuery<AnalyticsData>({
-    queryKey: ['/api/analytics'],
+interface AnalyticsSectionProps {
+  onStartAdaptiveQuiz?: (weakAreas: { chapter: string; difficulty: number; accuracy: number }[]) => void;
+  onNavigateToSection?: (section: 'quiz' | 'analytics' | 'progress') => void;
+}
+
+export function AnalyticsSection({ onStartAdaptiveQuiz, onNavigateToSection }: AnalyticsSectionProps) {
+  const chartRef = useRef<HTMLCanvasElement>(null);
+  const [timePeriod, setTimePeriod] = useState<'all' | 'week' | 'month'>('all');
+  const { toast } = useToast();
+
+  const { data: analytics, isLoading, refetch } = useQuery<AnalyticsData>({
+    queryKey: ['/api/analytics', timePeriod],
+    queryFn: async () => {
+      const response = await fetch(`/api/analytics?period=${timePeriod}`);
+      if (!response.ok) {
+        throw new Error('Failed to fetch analytics');
+      }
+      return response.json();
+    },
     staleTime: 30000, // Cache for 30 seconds
   });
+
+  // Fetch real quiz history data with proper typing
+  const { data: quizHistory } = useQuery<QuizHistoryItem[]>({
+    queryKey: ['/api/quiz/history'],
+    staleTime: 60000, // Cache for 1 minute
+  });
+
+  // Adaptive quiz mutation
+  const startAdaptiveQuizMutation = useMutation({
+    mutationFn: async (weakAreas: { chapter: string; difficulty: number; accuracy: number }[]) => {
+      const response = await apiRequest('POST', '/api/quiz/adaptive', {
+        weakAreas,
+        totalQuestions: 10
+      });
+      return response.json();
+    },
+    onSuccess: () => {
+      toast({
+        title: "Adaptive Quiz Started!",
+        description: "Navigate to the Quiz section to begin your personalized practice session.",
+      });
+      if (onNavigateToSection) {
+        onNavigateToSection('quiz');
+      }
+    },
+    onError: (error: any) => {
+      toast({
+        title: "Error",
+        description: "Failed to start adaptive quiz. Please try again.",
+        variant: "destructive",
+      });
+    }
+  });
+
+  // Generate report mutation with comprehensive data
+  const generateReportMutation = useMutation({
+    mutationFn: async () => {
+      // Create comprehensive report with all available data
+      const reportData = {
+        analytics,
+        quizHistory: quizHistory || [],
+        generatedAt: new Date().toISOString(),
+        timePeriod,
+        summary: {
+          overallAccuracy: analytics?.overallAccuracy || 0,
+          totalAttempts: analytics?.totalAttempts || 0,
+          averageTime: analytics?.averageTime || 0,
+          improvementRate: analytics?.improvementRate || 0,
+          weakAreasCount: analytics?.weakAreas?.length || 0,
+          strongestChapter: analytics?.performanceByChapter
+            ?.reduce((best, current) => 
+              current.accuracy > (best?.accuracy || 0) ? current : best, 
+              null as { chapter: string; accuracy: number } | null
+            )?.chapter || 'None'
+        },
+        metadata: {
+          reportType: 'Performance Analytics Report',
+          timePeriodFilter: timePeriod,
+          dataSourceVersion: '1.0'
+        }
+      };
+      return reportData;
+    },
+    onSuccess: (reportData) => {
+      downloadReport(reportData);
+      toast({
+        title: "Report Generated",
+        description: "Your performance report has been downloaded successfully.",
+      });
+    },
+    onError: () => {
+      toast({
+        title: "Error",
+        description: "Failed to generate report. Please try again.",
+        variant: "destructive",
+      });
+    }
+  });
+
+  // Use real improvement rate from analytics (calculated from historical data)
+  const getImprovementRate = () => {
+    if (!analytics) return 0;
+    return analytics.improvementRate;
+  };
+
+  // Handle practice button click
+  const handlePracticeNow = (area: { chapter: string; difficulty: number; accuracy: number }) => {
+    if (onStartAdaptiveQuiz) {
+      onStartAdaptiveQuiz([area]);
+    } else {
+      startAdaptiveQuizMutation.mutate([area]);
+    }
+  };
+
+  // Handle time period change
+  const handleTimePeriodChange = (value: string) => {
+    setTimePeriod(value as 'all' | 'week' | 'month');
+    refetch();
+  };
+
+  // Download report as JSON (could be enhanced to PDF)
+  const downloadReport = (data: any) => {
+    const jsonStr = JSON.stringify(data, null, 2);
+    const blob = new Blob([jsonStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `performance-report-${timePeriod}-${new Date().toISOString().split('T')[0]}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   useEffect(() => {
     if (analytics?.difficultyPerformance && chartRef.current) {
@@ -126,7 +269,7 @@ export function AnalyticsSection() {
       <div className="flex items-center justify-between">
         <h2 className="text-3xl font-bold text-foreground">Performance Analytics</h2>
         <div className="flex space-x-3">
-          <Select defaultValue="all">
+          <Select value={timePeriod} onValueChange={handleTimePeriodChange}>
             <SelectTrigger className="w-[180px]">
               <SelectValue placeholder="Select period" />
             </SelectTrigger>
@@ -136,8 +279,22 @@ export function AnalyticsSection() {
               <SelectItem value="month">Last 30 Days</SelectItem>
             </SelectContent>
           </Select>
-          <Button data-testid="generate-report">
-            Generate Report
+          <Button 
+            onClick={() => generateReportMutation.mutate()}
+            disabled={generateReportMutation.isPending || !analytics}
+            data-testid="generate-report"
+          >
+            {generateReportMutation.isPending ? (
+              <>
+                <Download className="w-4 h-4 mr-2 animate-spin" />
+                Generating...
+              </>
+            ) : (
+              <>
+                <FileDown className="w-4 h-4 mr-2" />
+                Generate Report
+              </>
+            )}
           </Button>
         </div>
       </div>
@@ -200,7 +357,7 @@ export function AnalyticsSection() {
               </div>
               <div>
                 <div className="text-2xl font-bold text-foreground" data-testid="improvement-rate">
-                  +12%
+                  {getImprovementRate() > 0 ? '+' : ''}{getImprovementRate()}%
                 </div>
                 <div className="text-sm text-muted-foreground">Improvement Rate</div>
               </div>
@@ -274,9 +431,11 @@ export function AnalyticsSection() {
                   <Button 
                     size="sm" 
                     className="bg-accent hover:bg-accent/90"
+                    onClick={() => handlePracticeNow(area)}
+                    disabled={startAdaptiveQuizMutation.isPending}
                     data-testid={`practice-${area.chapter.replace(/\s+/g, '-').toLowerCase()}`}
                   >
-                    Practice Now (10 Questions)
+                    {startAdaptiveQuizMutation.isPending ? 'Starting...' : 'Practice Now (10 Questions)'}
                   </Button>
                 </div>
               ))}
@@ -332,31 +491,67 @@ export function AnalyticsSection() {
                 </tr>
               </thead>
               <tbody>
-                <tr className="border-b border-muted/30">
-                  <td className="py-3 px-4 text-foreground">Today</td>
-                  <td className="py-3 px-4">
-                    <div className="flex space-x-2">
-                      {analytics.performanceByChapter.slice(0, 2).map((topic, index) => (
-                        <span 
-                          key={topic.chapter}
-                          className={`px-2 py-1 bg-chart-${index + 1}/10 text-chart-${index + 1} rounded text-xs`}
-                        >
-                          {topic.chapter}
+                {quizHistory && Array.isArray(quizHistory) && quizHistory.length > 0 ? (
+                  (quizHistory as any[]).slice(0, 5).map((session: any, index: number) => (
+                    <tr key={session.sessionId} className="border-b border-muted/30">
+                      <td className="py-3 px-4 text-foreground">
+                        {new Date(session.date).toLocaleDateString('en-US', {
+                          month: 'short',
+                          day: 'numeric',
+                          year: new Date(session.date).getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined
+                        })}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex space-x-2 flex-wrap">
+                          {session.chapters.slice(0, 3).map((chapter: string, topicIndex: number) => (
+                            <span 
+                              key={chapter}
+                              className={`px-2 py-1 bg-chart-${(topicIndex % 5) + 1}/10 text-chart-${(topicIndex % 5) + 1} rounded text-xs`}
+                            >
+                              {chapter}
+                            </span>
+                          ))}
+                          {session.chapters.length > 3 && (
+                            <span className="px-2 py-1 bg-muted/20 text-muted-foreground rounded text-xs">
+                              +{session.chapters.length - 3} more
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 font-medium text-foreground">
+                        {session.score}
+                        <span className="text-muted-foreground ml-1">
+                          ({session.accuracy}%)
                         </span>
-                      ))}
-                    </div>
-                  </td>
-                  <td className="py-3 px-4 font-medium text-foreground">
-                    {Math.round((analytics.overallAccuracy / 100) * 10)}/10
-                  </td>
-                  <td className="py-3 px-4 text-muted-foreground">{analytics.averageTime * 10}s avg</td>
-                  <td className="py-3 px-4">
-                    <span className="inline-flex items-center text-secondary text-sm">
-                      <TrendingUp className="w-4 h-4 mr-1" />
-                      +5%
-                    </span>
-                  </td>
-                </tr>
+                      </td>
+                      <td className="py-3 px-4 text-muted-foreground">
+                        {Math.floor(session.totalTime / 60)}:{(session.totalTime % 60).toString().padStart(2, '0')}
+                      </td>
+                      <td className="py-3 px-4">
+                        {session.improvement !== 0 ? (
+                          <span className={`inline-flex items-center text-sm ${
+                            session.improvement > 0 ? 'text-secondary' : 'text-destructive'
+                          }`}>
+                            {session.improvement > 0 ? (
+                              <TrendingUp className="w-4 h-4 mr-1" />
+                            ) : (
+                              <TrendingDown className="w-4 h-4 mr-1" />
+                            )}
+                            {session.improvement > 0 ? '+' : ''}{session.improvement}%
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground text-sm">-</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={5} className="py-6 text-center text-muted-foreground">
+                      No quiz history available. Complete a quiz to see your history!
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

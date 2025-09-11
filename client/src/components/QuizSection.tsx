@@ -31,9 +31,10 @@ interface AnswerResult {
 
 interface QuizSectionProps {
   onScoreUpdate: (score: number) => void;
+  adaptiveQuizAreas?: { chapter: string; difficulty: number; accuracy: number }[];
 }
 
-export function QuizSection({ onScoreUpdate }: QuizSectionProps) {
+export function QuizSection({ onScoreUpdate, adaptiveQuizAreas }: QuizSectionProps) {
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [selectedAnswer, setSelectedAnswer] = useState<number | null>(null);
   const [showExplanation, setShowExplanation] = useState(false);
@@ -46,8 +47,18 @@ export function QuizSection({ onScoreUpdate }: QuizSectionProps) {
   // Start quiz session
   const startQuizMutation = useMutation({
     mutationFn: async () => {
-      const response = await apiRequest('POST', '/api/quiz/start', { totalQuestions: 10 });
-      return response.json();
+      if (adaptiveQuizAreas && adaptiveQuizAreas.length > 0) {
+        // Start adaptive quiz targeting weak areas
+        const response = await apiRequest('POST', '/api/quiz/adaptive', { 
+          weakAreas: adaptiveQuizAreas,
+          totalQuestions: 10
+        });
+        return response.json();
+      } else {
+        // Start regular quiz
+        const response = await apiRequest('POST', '/api/quiz/start', { totalQuestions: 10 });
+        return response.json();
+      }
     },
     onSuccess: (data: QuizSession) => {
       setQuizSession(data);

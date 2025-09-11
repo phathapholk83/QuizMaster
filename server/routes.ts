@@ -232,39 +232,42 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Get overall analytics
+  // Get overall analytics with time-period filtering
   app.get("/api/analytics", async (req, res) => {
     try {
-      const performanceAnalytics = await storage.getPerformanceAnalytics();
-      const performanceByChapter = await storage.getPerformanceByChapter();
-      const weakAreas = await storage.getWeakAreas();
+      const period = (req.query.period as string) || 'all';
       
-      const totalAttempts = performanceAnalytics.reduce((sum, p) => sum + (p.totalAttempts || 0), 0);
-      const totalCorrect = performanceAnalytics.reduce((sum, p) => sum + (p.correctAttempts || 0), 0);
-      const overallAccuracy = totalAttempts > 0 ? (totalCorrect / totalAttempts) * 100 : 0;
-      
-      const averageTime = performanceAnalytics.length > 0 
-        ? performanceAnalytics.reduce((sum, p) => sum + (p.averageTime || 0), 0) / performanceAnalytics.length
-        : 0;
+      // Validate period parameter
+      if (!['all', 'week', 'month'].includes(period)) {
+        return res.status(400).json({ 
+          message: "Invalid period parameter. Must be 'all', 'week', or 'month'" 
+        });
+      }
 
-      // Get AI-generated insights
-      const performanceData = performanceAnalytics.map(p => ({
+      // Get time-filtered analytics using the new storage method
+      const analyticsData = await storage.getTimeFilteredAnalytics(period as 'all' | 'week' | 'month');
+      
+      // Get AI-generated insights based on performance data
+      const performanceData = analyticsData.performanceByChapter.map(p => ({
         chapter: p.chapter,
-        difficulty: p.difficulty,
-        accuracy: (p.totalAttempts || 0) > 0 ? ((p.correctAttempts || 0) / (p.totalAttempts || 0)) * 100 : 0,
-        totalAttempts: p.totalAttempts || 0
+        difficulty: 3, // Default difficulty for insights (could be enhanced)
+        accuracy: p.accuracy,
+        totalAttempts: p.totalAttempts
       }));
       
-      const insights = await openAIService.analyzePerformanceInsights(performanceData);
+      const insights = performanceData.length > 0 
+        ? await openAIService.analyzePerformanceInsights(performanceData)
+        : ["Complete a few quizzes to get personalized insights!"];
       
       res.json({
-        overallAccuracy: Math.round(overallAccuracy * 10) / 10,
-        totalAttempts,
-        averageTime: Math.round(averageTime),
-        performanceByChapter,
-        weakAreas,
+        overallAccuracy: analyticsData.overallAccuracy,
+        totalAttempts: analyticsData.totalAttempts,
+        averageTime: analyticsData.averageTime,
+        performanceByChapter: analyticsData.performanceByChapter,
+        weakAreas: analyticsData.weakAreas,
         insights,
-        difficultyPerformance: calculateDifficultyPerformance(performanceAnalytics)
+        difficultyPerformance: analyticsData.difficultyPerformance,
+        improvementRate: analyticsData.improvementRate
       });
     } catch (error: any) {
       res.status(500).json({ 
@@ -299,6 +302,55 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error: any) {
       res.status(500).json({ 
         message: "Failed to get progress data", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Get recent quiz history
+  app.get("/api/quiz/history", async (req, res) => {
+    try {
+      const limit = parseInt(req.query.limit as string) || 10;
+      const sessions = await storage.getRecentQuizSessions(limit);
+      
+      const historyData = [];
+      for (const session of sessions) {
+        const answers = await storage.getUserAnswersBySession(session.id);
+        const questionsAnswered = answers.length;
+        
+        // Get chapters covered in this session
+        const chaptersSet = new Set<string>();
+        for (const answer of answers) {
+          const question = await storage.getQuestionById(answer.questionId);
+          if (question) {
+            chaptersSet.add(question.chapter);
+          }
+        }
+        
+        const totalTime = answers.reduce((sum, a) => sum + (a.timeSpent || 0), 0);
+        const accuracy = questionsAnswered > 0 ? ((session.correctAnswers || 0) / questionsAnswered) * 100 : 0;
+        
+        // Calculate improvement by comparing with previous sessions (simple heuristic)
+        const previousAccuracy: number = historyData.length > 0 ? historyData[historyData.length - 1].accuracy : accuracy;
+        const improvement: number = accuracy - previousAccuracy;
+        
+        historyData.push({
+          sessionId: session.id,
+          date: session.startTime,
+          chapters: Array.from(chaptersSet),
+          score: `${session.correctAnswers || 0}/${questionsAnswered}`,
+          accuracy: Math.round(accuracy),
+          totalTime,
+          questionsAnswered,
+          isCompleted: session.isCompleted,
+          improvement: Math.round(improvement)
+        });
+      }
+      
+      res.json(historyData);
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to get quiz history", 
         error: error.message 
       });
     }
