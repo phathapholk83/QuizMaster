@@ -50,7 +50,7 @@ export class GoogleSheetsService {
           row[7] || ''
         ],
         correctAnswer: parseInt(row[8]) || 1
-      })).filter(q => q.chapter && q.question);
+      })).filter((q: any) => q.chapter && q.question);
 
     } catch (error) {
       console.error('Error fetching from Google Sheets:', error);

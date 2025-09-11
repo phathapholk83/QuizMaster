@@ -79,7 +79,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Submit an answer
   app.post("/api/quiz/answer", async (req, res) => {
     try {
+      if (process.env.NODE_ENV === 'development') {
+        console.log("Received answer data:", JSON.stringify(req.body, null, 2));
+      }
       const answerData = insertUserAnswerSchema.parse(req.body);
+      if (process.env.NODE_ENV === 'development') {
+        console.log("Parsed answer data:", JSON.stringify(answerData, null, 2));
+      }
       const question = await storage.getQuestionById(answerData.questionId);
       
       if (!question) {
@@ -88,12 +94,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
       
       const isCorrect = answerData.userAnswer === question.correctAnswer;
       const answer = await storage.createUserAnswer({
-        ...answerData,
+        sessionId: answerData.sessionId,
+        questionId: answerData.questionId,
+        userAnswer: answerData.userAnswer,
+        timeSpent: answerData.timeSpent,
         isCorrect
       });
       
       // Update performance analytics
-      await this.updatePerformanceAnalytics(question.chapter, question.difficulty, isCorrect, answerData.timeSpent || 0);
+      await updatePerformanceAnalytics(question.chapter, question.difficulty, isCorrect, answerData.timeSpent || 0);
       
       res.json({
         id: answer.id,
@@ -102,9 +111,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
         explanation: `The correct answer is choice ${question.correctAnswer}: ${question.choices[question.correctAnswer - 1]}`
       });
     } catch (error: any) {
+      if (process.env.NODE_ENV === 'development') {
+        console.log("Validation error:", error);
+        console.log("Error details:", error.issues || error.errors || error.message);
+      }
       res.status(400).json({ 
         message: "Invalid answer data", 
-        error: error.message 
+        error: process.env.NODE_ENV === 'development' ? error.message : 'Validation failed',
+        details: process.env.NODE_ENV === 'development' ? (error.issues || error.errors || "No additional details") : undefined
       });
     }
   });
@@ -130,7 +144,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
       
       // Get performance by chapter for this session
-      const performanceByChapter = await this.getSessionPerformanceByChapter(answers);
+      const performanceByChapter = await getSessionPerformanceByChapter(answers);
       const weakAreas = await storage.getWeakAreas();
       
       const result: QuizResultResponse = {
@@ -214,7 +228,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         performanceByChapter,
         weakAreas,
         insights,
-        difficultyPerformance: this.calculateDifficultyPerformance(performanceAnalytics)
+        difficultyPerformance: calculateDifficultyPerformance(performanceAnalytics)
       });
     } catch (error: any) {
       res.status(500).json({ 
@@ -235,7 +249,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const overallProgress = Math.round((questionsCompleted / totalQuestions) * 100);
       
       // Calculate mastery by topic and difficulty
-      const topicMastery = this.calculateTopicMastery(performanceAnalytics);
+      const topicMastery = calculateTopicMastery(performanceAnalytics);
       
       res.json({
         overallProgress,
