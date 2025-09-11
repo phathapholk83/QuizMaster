@@ -280,28 +280,43 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Get progress data
   app.get("/api/progress", async (req, res) => {
     try {
-      const performanceByChapter = await storage.getPerformanceByChapter();
-      const performanceAnalytics = await storage.getPerformanceAnalytics();
-      
-      const totalQuestions = 100; // Based on Google Sheets data
-      const questionsCompleted = performanceAnalytics.reduce((sum, p) => sum + (p.totalAttempts || 0), 0);
-      const overallProgress = Math.round((questionsCompleted / totalQuestions) * 100);
+      const [performanceByChapter, performanceAnalytics, progressMetrics] = await Promise.all([
+        storage.getPerformanceByChapter(),
+        storage.getPerformanceAnalytics(),
+        storage.getProgressMetrics()
+      ]);
       
       // Calculate mastery by topic and difficulty
       const topicMastery = calculateTopicMastery(performanceAnalytics);
       
+      const allQuestions = await storage.getAllQuestions();
+      const totalQuestions = allQuestions.length || 100; // Use actual count from database
+      
       res.json({
-        overallProgress,
-        questionsCompleted,
+        overallProgress: progressMetrics.overallProgress,
+        questionsCompleted: progressMetrics.questionsCompleted,
         totalQuestions,
         performanceByChapter,
         topicMastery,
-        studyStreak: 7, // This would be calculated based on session dates
-        timeSpent: Math.round(questionsCompleted * 1.5) // Approximate time spent in minutes
+        studyStreak: progressMetrics.studyStreak,
+        timeSpent: Math.round(progressMetrics.totalTimeSpent / 60) // Convert seconds to minutes
       });
     } catch (error: any) {
       res.status(500).json({ 
         message: "Failed to get progress data", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Get study calendar data
+  app.get("/api/progress/calendar", async (req, res) => {
+    try {
+      const calendarData = await storage.getStudyCalendarData();
+      res.json(calendarData);
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to get calendar data", 
         error: error.message 
       });
     }
