@@ -6,6 +6,12 @@ import { ProgressSection } from "@/components/ProgressSection";
 export default function Home() {
   const [currentSection, setCurrentSection] = useState<'quiz' | 'analytics' | 'progress'>('quiz');
   const [currentScore, setCurrentScore] = useState(0);
+  const [adaptiveQuizAreas, setAdaptiveQuizAreas] = useState<{ chapter: string; difficulty: number; accuracy: number }[]>([]);
+
+  const handleStartAdaptiveQuiz = (weakAreas: { chapter: string; difficulty: number; accuracy: number }[]) => {
+    setAdaptiveQuizAreas(weakAreas);
+    setCurrentSection('quiz');
+  };
 
   const NavButton = ({ 
     section, 
@@ -67,8 +73,8 @@ export default function Home() {
       </header>
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {currentSection === 'quiz' && <QuizSection onScoreUpdate={setCurrentScore} />}
-        {currentSection === 'analytics' && <AnalyticsSection />}
+        {currentSection === 'quiz' && <QuizSection onScoreUpdate={setCurrentScore} adaptiveQuizAreas={adaptiveQuizAreas} />}
+        {currentSection === 'analytics' && <AnalyticsSection onStartAdaptiveQuiz={handleStartAdaptiveQuiz} onNavigateToSection={setCurrentSection} />}
         {currentSection === 'progress' && <ProgressSection />}
       </div>
     </div>
