@@ -1,0 +1,360 @@
+import type { Express } from "express";
+import { createServer, type Server } from "http";
+import { storage } from "./storage";
+import { googleSheetsService } from "./services/googleSheets";
+import { openAIService } from "./services/openai";
+import { 
+  insertQuestionSchema, 
+  insertQuizSessionSchema, 
+  insertUserAnswerSchema,
+  type QuizQuestionResponse,
+  type QuizResultResponse,
+  type AdaptiveQuizRequest
+} from "@shared/schema";
+import { z } from "zod";
+
+export async function registerRoutes(app: Express): Promise<Server> {
+  // Initialize questions from Google Sheets
+  app.post("/api/questions/sync", async (req, res) => {
+    try {
+      const questionsData = await googleSheetsService.fetchQuestions();
+      
+      for (const questionData of questionsData) {
+        const validatedData = insertQuestionSchema.parse(questionData);
+        await storage.createQuestion(validatedData);
+      }
+      
+      res.json({ 
+        message: `Synced ${questionsData.length} questions from Google Sheets`,
+        count: questionsData.length 
+      });
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to sync questions", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Start a new quiz session
+  app.post("/api/quiz/start", async (req, res) => {
+    try {
+      const { totalQuestions = 10 } = req.body;
+      
+      // Ensure questions are loaded
+      const allQuestions = await storage.getAllQuestions();
+      if (allQuestions.length === 0) {
+        // Auto-sync if no questions exist
+        const questionsData = await googleSheetsService.fetchQuestions();
+        for (const questionData of questionsData) {
+          const validatedData = insertQuestionSchema.parse(questionData);
+          await storage.createQuestion(validatedData);
+        }
+      }
+      
+      const session = await storage.createQuizSession({ totalQuestions });
+      const questions = await storage.getRandomQuestions(totalQuestions);
+      
+      const questionResponses: QuizQuestionResponse[] = questions.map(q => ({
+        id: q.id,
+        questionId: q.questionId,
+        chapter: q.chapter,
+        question: q.question,
+        difficulty: q.difficulty,
+        choices: q.choices
+      }));
+      
+      res.json({
+        sessionId: session.id,
+        questions: questionResponses
+      });
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to start quiz", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Submit an answer
+  app.post("/api/quiz/answer", async (req, res) => {
+    try {
+      const answerData = insertUserAnswerSchema.parse(req.body);
+      const question = await storage.getQuestionById(answerData.questionId);
+      
+      if (!question) {
+        return res.status(404).json({ message: "Question not found" });
+      }
+      
+      const isCorrect = answerData.userAnswer === question.correctAnswer;
+      const answer = await storage.createUserAnswer({
+        ...answerData,
+        isCorrect
+      });
+      
+      // Update performance analytics
+      await this.updatePerformanceAnalytics(question.chapter, question.difficulty, isCorrect, answerData.timeSpent || 0);
+      
+      res.json({
+        id: answer.id,
+        isCorrect,
+        correctAnswer: question.correctAnswer,
+        explanation: `The correct answer is choice ${question.correctAnswer}: ${question.choices[question.correctAnswer - 1]}`
+      });
+    } catch (error: any) {
+      res.status(400).json({ 
+        message: "Invalid answer data", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Complete quiz and get results
+  app.post("/api/quiz/:sessionId/complete", async (req, res) => {
+    try {
+      const { sessionId } = req.params;
+      const session = await storage.getQuizSession(sessionId);
+      
+      if (!session) {
+        return res.status(404).json({ message: "Quiz session not found" });
+      }
+      
+      const answers = await storage.getUserAnswersBySession(sessionId);
+      const correctAnswers = answers.filter(a => a.isCorrect).length;
+      const totalTime = answers.reduce((sum, a) => sum + (a.timeSpent || 0), 0);
+      
+      const updatedSession = await storage.updateQuizSession(sessionId, {
+        correctAnswers,
+        endTime: new Date(),
+        isCompleted: true
+      });
+      
+      // Get performance by chapter for this session
+      const performanceByChapter = await this.getSessionPerformanceByChapter(answers);
+      const weakAreas = await storage.getWeakAreas();
+      
+      const result: QuizResultResponse = {
+        sessionId,
+        totalQuestions: session.totalQuestions,
+        correctAnswers,
+        totalTime,
+        accuracy: (correctAnswers / session.totalQuestions) * 100,
+        performanceByChapter,
+        weakAreas: weakAreas.slice(0, 5) // Top 5 weak areas
+      };
+      
+      res.json(result);
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to complete quiz", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Get adaptive quiz based on weak areas
+  app.post("/api/quiz/adaptive", async (req, res) => {
+    try {
+      const { weakAreas, previousQuestions = [] } = req.body as AdaptiveQuizRequest;
+      const allQuestions = await storage.getAllQuestions();
+      
+      const adaptiveQuestions = await openAIService.generateAdaptiveQuestions(
+        weakAreas,
+        allQuestions.filter(q => !previousQuestions.includes(q.questionId)),
+        10
+      );
+      
+      const questionResponses: QuizQuestionResponse[] = adaptiveQuestions.map(q => ({
+        id: q.id,
+        questionId: q.questionId,
+        chapter: q.chapter,
+        question: q.question,
+        difficulty: q.difficulty,
+        choices: q.choices
+      }));
+      
+      res.json({ questions: questionResponses });
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to generate adaptive quiz", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Get overall analytics
+  app.get("/api/analytics", async (req, res) => {
+    try {
+      const performanceAnalytics = await storage.getPerformanceAnalytics();
+      const performanceByChapter = await storage.getPerformanceByChapter();
+      const weakAreas = await storage.getWeakAreas();
+      
+      const totalAttempts = performanceAnalytics.reduce((sum, p) => sum + (p.totalAttempts || 0), 0);
+      const totalCorrect = performanceAnalytics.reduce((sum, p) => sum + (p.correctAttempts || 0), 0);
+      const overallAccuracy = totalAttempts > 0 ? (totalCorrect / totalAttempts) * 100 : 0;
+      
+      const averageTime = performanceAnalytics.length > 0 
+        ? performanceAnalytics.reduce((sum, p) => sum + (p.averageTime || 0), 0) / performanceAnalytics.length
+        : 0;
+
+      // Get AI-generated insights
+      const performanceData = performanceAnalytics.map(p => ({
+        chapter: p.chapter,
+        difficulty: p.difficulty,
+        accuracy: (p.totalAttempts || 0) > 0 ? ((p.correctAttempts || 0) / (p.totalAttempts || 0)) * 100 : 0,
+        totalAttempts: p.totalAttempts || 0
+      }));
+      
+      const insights = await openAIService.analyzePerformanceInsights(performanceData);
+      
+      res.json({
+        overallAccuracy: Math.round(overallAccuracy * 10) / 10,
+        totalAttempts,
+        averageTime: Math.round(averageTime),
+        performanceByChapter,
+        weakAreas,
+        insights,
+        difficultyPerformance: this.calculateDifficultyPerformance(performanceAnalytics)
+      });
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to get analytics", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Get progress data
+  app.get("/api/progress", async (req, res) => {
+    try {
+      const performanceByChapter = await storage.getPerformanceByChapter();
+      const performanceAnalytics = await storage.getPerformanceAnalytics();
+      
+      const totalQuestions = 100; // Based on Google Sheets data
+      const questionsCompleted = performanceAnalytics.reduce((sum, p) => sum + (p.totalAttempts || 0), 0);
+      const overallProgress = Math.round((questionsCompleted / totalQuestions) * 100);
+      
+      // Calculate mastery by topic and difficulty
+      const topicMastery = this.calculateTopicMastery(performanceAnalytics);
+      
+      res.json({
+        overallProgress,
+        questionsCompleted,
+        totalQuestions,
+        performanceByChapter,
+        topicMastery,
+        studyStreak: 7, // This would be calculated based on session dates
+        timeSpent: Math.round(questionsCompleted * 1.5) // Approximate time spent in minutes
+      });
+    } catch (error: any) {
+      res.status(500).json({ 
+        message: "Failed to get progress data", 
+        error: error.message 
+      });
+    }
+  });
+
+  // Helper method to update performance analytics
+  const updatePerformanceAnalytics = async (chapter: string, difficulty: number, isCorrect: boolean, timeSpent: number) => {
+    const existing = await storage.getPerformanceAnalytics();
+    const key = `${chapter}-${difficulty}`;
+    const currentAnalytics = existing.find(p => `${p.chapter}-${p.difficulty}` === key);
+    
+    if (currentAnalytics) {
+      const newTotalAttempts = (currentAnalytics.totalAttempts || 0) + 1;
+      const newCorrectAttempts = (currentAnalytics.correctAttempts || 0) + (isCorrect ? 1 : 0);
+      const newAverageTime = Math.round(((currentAnalytics.averageTime || 0) * (newTotalAttempts - 1) + timeSpent) / newTotalAttempts);
+      
+      await storage.updatePerformanceAnalytics({
+        chapter,
+        difficulty,
+        totalAttempts: newTotalAttempts,
+        correctAttempts: newCorrectAttempts,
+        averageTime: newAverageTime
+      });
+    } else {
+      await storage.updatePerformanceAnalytics({
+        chapter,
+        difficulty,
+        totalAttempts: 1,
+        correctAttempts: isCorrect ? 1 : 0,
+        averageTime: timeSpent
+      });
+    }
+  };
+
+  const getSessionPerformanceByChapter = async (answers: any[]) => {
+    const byChapter = new Map<string, { total: number; correct: number; time: number }>();
+    
+    for (const answer of answers) {
+      const question = await storage.getQuestionById(answer.questionId);
+      if (!question) continue;
+      
+      const existing = byChapter.get(question.chapter) || { total: 0, correct: 0, time: 0 };
+      byChapter.set(question.chapter, {
+        total: existing.total + 1,
+        correct: existing.correct + (answer.isCorrect ? 1 : 0),
+        time: existing.time + (answer.timeSpent || 0)
+      });
+    }
+    
+    return Array.from(byChapter.entries()).map(([chapter, stats]) => ({
+      chapter,
+      accuracy: Math.round((stats.correct / stats.total) * 100),
+      averageTime: Math.round(stats.time / stats.total)
+    }));
+  };
+
+  const calculateDifficultyPerformance = (analytics: any[]) => {
+    const byDifficulty = new Map<number, { total: number; correct: number }>();
+    
+    analytics.forEach(a => {
+      const existing = byDifficulty.get(a.difficulty) || { total: 0, correct: 0 };
+      byDifficulty.set(a.difficulty, {
+        total: existing.total + (a.totalAttempts || 0),
+        correct: existing.correct + (a.correctAttempts || 0)
+      });
+    });
+    
+    return Array.from({ length: 5 }, (_, i) => {
+      const level = i + 1;
+      const stats = byDifficulty.get(level) || { total: 0, correct: 0 };
+      return {
+        level,
+        accuracy: stats.total > 0 ? Math.round((stats.correct / stats.total) * 100) : 0,
+        attempts: stats.total
+      };
+    });
+  };
+
+  const calculateTopicMastery = (analytics: any[]) => {
+    const topics = ['Ratio', 'Percentage', 'Negative Number', 'Mean Median Mode', 'Decimal'];
+    
+    return topics.map(topic => {
+      const topicAnalytics = analytics.filter(a => a.chapter === topic);
+      const difficultyLevels = Array.from({ length: 5 }, (_, i) => {
+        const level = i + 1;
+        const levelAnalytics = topicAnalytics.find(a => a.difficulty === level);
+        const accuracy = levelAnalytics && levelAnalytics.totalAttempts > 0 
+          ? Math.round((levelAnalytics.correctAttempts / levelAnalytics.totalAttempts) * 100)
+          : 0;
+        return { level, accuracy };
+      });
+      
+      const overallAccuracy = topicAnalytics.length > 0
+        ? Math.round(topicAnalytics.reduce((sum, a) => {
+            return sum + (a.totalAttempts > 0 ? (a.correctAttempts / a.totalAttempts) * 100 : 0);
+          }, 0) / topicAnalytics.length)
+        : 0;
+      
+      return {
+        topic,
+        overallAccuracy,
+        difficultyLevels
+      };
+    });
+  };
+
+  const httpServer = createServer(app);
+  return httpServer;
+}
