@@ -6,9 +6,25 @@ import {
   type UserAnswer,
   type InsertUserAnswer,
   type PerformanceAnalytics,
-  type InsertPerformanceAnalytics
+  type InsertPerformanceAnalytics,
+  questions,
+  quizSessions,
+  userAnswers,
+  performanceAnalytics
 } from "@shared/schema";
 import { randomUUID } from "crypto";
+import { drizzle } from 'drizzle-orm/neon-http';
+import { neon } from '@neondatabase/serverless';
+import { eq, and, sql, desc } from 'drizzle-orm';
+
+// Database connection
+const databaseUrl = process.env.DATABASE_URL;
+if (!databaseUrl) {
+  throw new Error('DATABASE_URL environment variable is required');
+}
+
+const neonClient = neon(databaseUrl);
+const db = drizzle(neonClient);
 
 export interface IStorage {
   // Questions
@@ -34,140 +50,128 @@ export interface IStorage {
   getWeakAreas(): Promise<{ chapter: string; difficulty: number; accuracy: number }[]>;
 }
 
-export class MemStorage implements IStorage {
-  private questions: Map<string, Question>;
-  private quizSessions: Map<string, QuizSession>;
-  private userAnswers: Map<string, UserAnswer>;
-  private performanceAnalytics: Map<string, PerformanceAnalytics>;
-
-  constructor() {
-    this.questions = new Map();
-    this.quizSessions = new Map();
-    this.userAnswers = new Map();
-    this.performanceAnalytics = new Map();
-  }
+export class DatabaseStorage implements IStorage {
 
   // Questions
   async createQuestion(insertQuestion: InsertQuestion): Promise<Question> {
-    const id = randomUUID();
-    const question: Question = { 
-      ...insertQuestion, 
-      id, 
-      choices: insertQuestion.choices as string[] 
-    };
-    this.questions.set(id, question);
+    const [question] = await db.insert(questions).values({
+      ...insertQuestion,
+      id: randomUUID()
+    }).returning();
     return question;
   }
 
   async getQuestionById(id: string): Promise<Question | undefined> {
-    return this.questions.get(id);
+    const [question] = await db.select().from(questions).where(eq(questions.id, id));
+    return question;
   }
 
   async getRandomQuestions(count: number, excludeIds: number[] = []): Promise<Question[]> {
-    const allQuestions = Array.from(this.questions.values())
-      .filter(q => !excludeIds.includes(q.questionId));
+    let query = db.select().from(questions);
     
+    if (excludeIds.length > 0) {
+      query = query.where(sql`${questions.questionId} NOT IN (${sql.join(excludeIds, sql`, `)})`);
+    }
+    
+    const allQuestions = await query;
     const shuffled = allQuestions.sort(() => Math.random() - 0.5);
     return shuffled.slice(0, count);
   }
 
   async getQuestionsByChapterAndDifficulty(chapter: string, difficulty: number, count: number): Promise<Question[]> {
-    const filtered = Array.from(this.questions.values())
-      .filter(q => q.chapter === chapter && q.difficulty === difficulty);
+    const allQuestions = await db.select().from(questions)
+      .where(and(eq(questions.chapter, chapter), eq(questions.difficulty, difficulty)));
     
-    const shuffled = filtered.sort(() => Math.random() - 0.5);
+    const shuffled = allQuestions.sort(() => Math.random() - 0.5);
     return shuffled.slice(0, count);
   }
 
   async getAllQuestions(): Promise<Question[]> {
-    return Array.from(this.questions.values());
+    return await db.select().from(questions);
   }
 
   // Quiz Sessions
   async createQuizSession(insertSession: InsertQuizSession): Promise<QuizSession> {
-    const id = randomUUID();
-    const session: QuizSession = { 
-      ...insertSession, 
-      id,
+    const [session] = await db.insert(quizSessions).values({
+      ...insertSession,
+      id: randomUUID(),
       startTime: new Date(),
       endTime: null,
       correctAnswers: 0,
       isCompleted: false
-    };
-    this.quizSessions.set(id, session);
+    }).returning();
     return session;
   }
 
   async getQuizSession(id: string): Promise<QuizSession | undefined> {
-    return this.quizSessions.get(id);
+    const [session] = await db.select().from(quizSessions).where(eq(quizSessions.id, id));
+    return session;
   }
 
   async updateQuizSession(id: string, updates: Partial<QuizSession>): Promise<QuizSession | undefined> {
-    const session = this.quizSessions.get(id);
-    if (!session) return undefined;
-    
-    const updated = { ...session, ...updates };
-    this.quizSessions.set(id, updated);
+    const [updated] = await db.update(quizSessions)
+      .set(updates)
+      .where(eq(quizSessions.id, id))
+      .returning();
     return updated;
   }
 
   // User Answers
   async createUserAnswer(insertAnswer: InsertUserAnswer & { isCorrect: boolean }): Promise<UserAnswer> {
-    const id = randomUUID();
-    const answer: UserAnswer = {
-      sessionId: insertAnswer.sessionId,
-      questionId: insertAnswer.questionId,
-      userAnswer: insertAnswer.userAnswer,
-      isCorrect: insertAnswer.isCorrect,
+    const [answer] = await db.insert(userAnswers).values({
+      ...insertAnswer,
+      id: randomUUID(),
       timeSpent: insertAnswer.timeSpent ?? null,
-      id,
       answeredAt: new Date()
-    };
-    this.userAnswers.set(id, answer);
+    }).returning();
     return answer;
   }
 
   async getUserAnswersBySession(sessionId: string): Promise<UserAnswer[]> {
-    return Array.from(this.userAnswers.values())
-      .filter(answer => answer.sessionId === sessionId);
+    return await db.select().from(userAnswers).where(eq(userAnswers.sessionId, sessionId));
   }
 
   // Performance Analytics
   async updatePerformanceAnalytics(insertAnalytics: InsertPerformanceAnalytics): Promise<PerformanceAnalytics> {
-    const key = `${insertAnalytics.chapter}-${insertAnalytics.difficulty}`;
-    const existing = this.performanceAnalytics.get(key);
+    // Try to find existing analytics for this chapter/difficulty combination
+    const [existing] = await db.select().from(performanceAnalytics)
+      .where(and(
+        eq(performanceAnalytics.chapter, insertAnalytics.chapter),
+        eq(performanceAnalytics.difficulty, insertAnalytics.difficulty)
+      ));
     
     if (existing) {
-      const updated: PerformanceAnalytics = {
-        ...existing,
-        totalAttempts: insertAnalytics.totalAttempts || existing.totalAttempts,
-        correctAttempts: insertAnalytics.correctAttempts || existing.correctAttempts,
-        averageTime: insertAnalytics.averageTime || existing.averageTime,
-        lastUpdated: new Date()
-      };
-      this.performanceAnalytics.set(key, updated);
+      // Update existing analytics
+      const [updated] = await db.update(performanceAnalytics)
+        .set({
+          totalAttempts: insertAnalytics.totalAttempts || existing.totalAttempts,
+          correctAttempts: insertAnalytics.correctAttempts || existing.correctAttempts,
+          averageTime: insertAnalytics.averageTime || existing.averageTime,
+          lastUpdated: new Date()
+        })
+        .where(eq(performanceAnalytics.id, existing.id))
+        .returning();
       return updated;
     } else {
-      const id = randomUUID();
-      const analytics: PerformanceAnalytics = {
+      // Create new analytics
+      const [analytics] = await db.insert(performanceAnalytics).values({
         ...insertAnalytics,
-        id,
+        id: randomUUID(),
         totalAttempts: insertAnalytics.totalAttempts || 0,
         correctAttempts: insertAnalytics.correctAttempts || 0,
         averageTime: insertAnalytics.averageTime || 0,
         lastUpdated: new Date()
-      };
-      this.performanceAnalytics.set(key, analytics);
+      }).returning();
       return analytics;
     }
   }
 
   async getPerformanceAnalytics(): Promise<PerformanceAnalytics[]> {
-    return Array.from(this.performanceAnalytics.values());
+    return await db.select().from(performanceAnalytics);
   }
 
   async getPerformanceByChapter(): Promise<{ chapter: string; accuracy: number; totalAttempts: number }[]> {
-    const analytics = Array.from(this.performanceAnalytics.values());
+    const analytics = await db.select().from(performanceAnalytics);
     const byChapter = new Map<string, { total: number; correct: number }>();
 
     analytics.forEach(a => {
@@ -186,7 +190,7 @@ export class MemStorage implements IStorage {
   }
 
   async getWeakAreas(): Promise<{ chapter: string; difficulty: number; accuracy: number }[]> {
-    const analytics = Array.from(this.performanceAnalytics.values());
+    const analytics = await db.select().from(performanceAnalytics);
     
     return analytics
       .map(a => ({
@@ -199,4 +203,4 @@ export class MemStorage implements IStorage {
   }
 }
 
-export const storage = new MemStorage();
+export const storage = new DatabaseStorage();
