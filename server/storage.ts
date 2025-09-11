@@ -62,6 +62,17 @@ export interface IStorage {
     difficultyPerformance: { level: number; accuracy: number; attempts: number }[];
     improvementRate: number;
   }>;
+
+  // Progress tracking methods
+  calculateStudyStreak(): Promise<number>;
+  getTotalTimeSpent(): Promise<number>;
+  getStudyCalendarData(): Promise<{ date: string; sessions: number; totalTime: number; accuracy: number }[]>;
+  getProgressMetrics(): Promise<{
+    studyStreak: number;
+    totalTimeSpent: number;
+    questionsCompleted: number;
+    overallProgress: number;
+  }>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -74,8 +85,7 @@ export class DatabaseStorage implements IStorage {
       question: insertQuestion.question,
       difficulty: insertQuestion.difficulty,
       choices: insertQuestion.choices,
-      correctAnswer: insertQuestion.correctAnswer,
-      id: randomUUID()
+      correctAnswer: insertQuestion.correctAnswer
     }).returning();
     return question;
   }
@@ -299,7 +309,7 @@ export class DatabaseStorage implements IStorage {
       .where(sql`${userAnswers.sessionId} IN (${sql.join(sessionIds, sql`, `)})`);
 
     // Get question details for performance analysis
-    const questionIds = [...new Set(allAnswers.map(a => a.questionId))];
+    const questionIds = Array.from(new Set(allAnswers.map(a => a.questionId)));
     const allQuestions = await db.select().from(questions)
       .where(sql`${questions.id} IN (${sql.join(questionIds, sql`, `)})`);
     
@@ -414,6 +424,128 @@ export class DatabaseStorage implements IStorage {
     }, 0) / previousSessions.length;
 
     return Math.round(recentAccuracy - previousAccuracy);
+  }
+
+  // Calculate study streak - consecutive days with quiz sessions
+  async calculateStudyStreak(): Promise<number> {
+    const completedSessions = await db.select({
+      startTime: quizSessions.startTime
+    })
+    .from(quizSessions)
+    .where(eq(quizSessions.isCompleted, true))
+    .orderBy(desc(quizSessions.startTime));
+
+    if (completedSessions.length === 0) return 0;
+
+    // Get unique dates (YYYY-MM-DD format)
+    const studyDates = Array.from(new Set(
+      completedSessions
+        .map(s => s.startTime?.toISOString().split('T')[0])
+        .filter(Boolean) as string[]
+    )).sort((a, b) => b.localeCompare(a)); // Most recent first
+
+    if (studyDates.length === 0) return 0;
+
+    let streak = 0;
+    const today = new Date().toISOString().split('T')[0];
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    
+    // Check if there's activity today or yesterday (to maintain streak)
+    let currentDate = studyDates.includes(today) ? today : (studyDates.includes(yesterday) ? yesterday : null);
+    
+    if (!currentDate) return 0;
+
+    // Count consecutive days backwards
+    const currentDateObj = new Date(currentDate);
+    
+    for (let i = 0; i < studyDates.length; i++) {
+      const expectedDate = new Date(currentDateObj);
+      expectedDate.setDate(expectedDate.getDate() - i);
+      const expectedDateStr = expectedDate.toISOString().split('T')[0];
+      
+      if (studyDates.includes(expectedDateStr)) {
+        streak++;
+      } else {
+        break;
+      }
+    }
+
+    return streak;
+  }
+
+  // Get total time spent across all sessions
+  async getTotalTimeSpent(): Promise<number> {
+    const result = await db.select({
+      totalTime: sql<number>`COALESCE(SUM(${userAnswers.timeSpent}), 0)`
+    }).from(userAnswers);
+    
+    return result[0]?.totalTime || 0;
+  }
+
+  // Get study calendar data for frontend visualization
+  async getStudyCalendarData(): Promise<{ date: string; sessions: number; totalTime: number; accuracy: number }[]> {
+    const sessions = await db.select()
+      .from(quizSessions)
+      .where(eq(quizSessions.isCompleted, true))
+      .orderBy(desc(quizSessions.startTime));
+
+    const calendarMap = new Map<string, { sessions: number; totalTime: number; totalQuestions: number; correctAnswers: number }>();
+
+    for (const session of sessions) {
+      if (!session.startTime) continue;
+      
+      const dateKey = session.startTime.toISOString().split('T')[0];
+      const existing = calendarMap.get(dateKey) || { sessions: 0, totalTime: 0, totalQuestions: 0, correctAnswers: 0 };
+      
+      // Get answers for this session to calculate time
+      const answers = await this.getUserAnswersBySession(session.id);
+      const sessionTime = answers.reduce((sum, a) => sum + (a.timeSpent || 0), 0);
+      
+      calendarMap.set(dateKey, {
+        sessions: existing.sessions + 1,
+        totalTime: existing.totalTime + sessionTime,
+        totalQuestions: existing.totalQuestions + session.totalQuestions,
+        correctAnswers: existing.correctAnswers + (session.correctAnswers || 0)
+      });
+    }
+
+    return Array.from(calendarMap.entries()).map(([date, data]) => ({
+      date,
+      sessions: data.sessions,
+      totalTime: data.totalTime,
+      accuracy: data.totalQuestions > 0 ? (data.correctAnswers / data.totalQuestions) * 100 : 0
+    })).sort((a, b) => b.date.localeCompare(a.date)); // Most recent first
+  }
+
+  // Get consolidated progress metrics
+  async getProgressMetrics(): Promise<{
+    studyStreak: number;
+    totalTimeSpent: number;
+    questionsCompleted: number;
+    overallProgress: number;
+  }> {
+    const [studyStreak, totalTimeSpent] = await Promise.all([
+      this.calculateStudyStreak(),
+      this.getTotalTimeSpent()
+    ]);
+
+    // Get total questions completed across all sessions
+    const result = await db.select({
+      questionsCompleted: sql<number>`COALESCE(COUNT(*), 0)`
+    }).from(userAnswers);
+    
+    const questionsCompleted = result[0]?.questionsCompleted || 0;
+    const totalQuestions = await db.select({ count: sql<number>`COUNT(*)` }).from(questions);
+    const totalQuestionsCount = totalQuestions[0]?.count || 100;
+    
+    const overallProgress = Math.min(100, Math.round((questionsCompleted / totalQuestionsCount) * 100));
+
+    return {
+      studyStreak,
+      totalTimeSpent,
+      questionsCompleted,
+      overallProgress
+    };
   }
 }
 
