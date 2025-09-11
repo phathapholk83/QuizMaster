@@ -50,7 +50,11 @@ export class MemStorage implements IStorage {
   // Questions
   async createQuestion(insertQuestion: InsertQuestion): Promise<Question> {
     const id = randomUUID();
-    const question: Question = { ...insertQuestion, id };
+    const question: Question = { 
+      ...insertQuestion, 
+      id, 
+      choices: insertQuestion.choices as string[] 
+    };
     this.questions.set(id, question);
     return question;
   }
@@ -108,10 +112,14 @@ export class MemStorage implements IStorage {
   }
 
   // User Answers
-  async createUserAnswer(insertAnswer: InsertUserAnswer): Promise<UserAnswer> {
+  async createUserAnswer(insertAnswer: InsertUserAnswer & { isCorrect: boolean }): Promise<UserAnswer> {
     const id = randomUUID();
     const answer: UserAnswer = {
-      ...insertAnswer,
+      sessionId: insertAnswer.sessionId,
+      questionId: insertAnswer.questionId,
+      userAnswer: insertAnswer.userAnswer,
+      isCorrect: insertAnswer.isCorrect,
+      timeSpent: insertAnswer.timeSpent ?? null,
       id,
       answeredAt: new Date()
     };

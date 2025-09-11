@@ -54,6 +54,7 @@ export const insertQuizSessionSchema = createInsertSchema(quizSessions).omit({
 export const insertUserAnswerSchema = createInsertSchema(userAnswers).omit({
   id: true,
   answeredAt: true,
+  isCorrect: true,
 });
 
 export const insertPerformanceAnalyticsSchema = createInsertSchema(performanceAnalytics).omit({
