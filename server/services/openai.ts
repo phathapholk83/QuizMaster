@@ -114,29 +114,43 @@ Return the response in JSON format:
     }
 
     const adaptiveQuestions: Question[] = [];
+    const usedQuestionIds = new Set<number>(); // Track questionId to prevent duplicates
     
     // Prioritize questions from weak areas
     for (const weakArea of weakAreas.slice(0, 3)) {
       const relevantQuestions = existingQuestions.filter(q => 
         q.chapter === weakArea.chapter && 
-        (q.difficulty === weakArea.difficulty || q.difficulty === weakArea.difficulty - 1)
+        (q.difficulty === weakArea.difficulty || q.difficulty === weakArea.difficulty - 1) &&
+        !usedQuestionIds.has(q.questionId) // Ensure no duplicates by questionId
       );
       
       const questionsToAdd = relevantQuestions
         .sort(() => Math.random() - 0.5)
         .slice(0, Math.ceil(count / Math.min(weakAreas.length, 3)));
       
-      adaptiveQuestions.push(...questionsToAdd);
+      // Add questions and track their IDs
+      for (const question of questionsToAdd) {
+        if (adaptiveQuestions.length < count && !usedQuestionIds.has(question.questionId)) {
+          adaptiveQuestions.push(question);
+          usedQuestionIds.add(question.questionId);
+        }
+      }
     }
 
     // Fill remaining slots with random questions if needed
     if (adaptiveQuestions.length < count) {
       const remainingQuestions = existingQuestions
-        .filter(q => !adaptiveQuestions.some(aq => aq.id === q.id))
+        .filter(q => !usedQuestionIds.has(q.questionId)) // Use questionId for deduplication
         .sort(() => Math.random() - 0.5)
         .slice(0, count - adaptiveQuestions.length);
       
-      adaptiveQuestions.push(...remainingQuestions);
+      // Add remaining questions and track their IDs
+      for (const question of remainingQuestions) {
+        if (adaptiveQuestions.length < count && !usedQuestionIds.has(question.questionId)) {
+          adaptiveQuestions.push(question);
+          usedQuestionIds.add(question.questionId);
+        }
+      }
     }
 
     return adaptiveQuestions.slice(0, count);

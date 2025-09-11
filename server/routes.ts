@@ -169,25 +169,61 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Get adaptive quiz based on weak areas
   app.post("/api/quiz/adaptive", async (req, res) => {
     try {
-      const { weakAreas, previousQuestions = [] } = req.body as AdaptiveQuizRequest;
+      const { weakAreas, previousQuestions = [], totalQuestions = 10 } = req.body as AdaptiveQuizRequest & { totalQuestions?: number };
       const allQuestions = await storage.getAllQuestions();
+      
+      // Create a quiz session first
+      const session = await storage.createQuizSession({ totalQuestions });
       
       const adaptiveQuestions = await openAIService.generateAdaptiveQuestions(
         weakAreas,
         allQuestions.filter(q => !previousQuestions.includes(q.questionId)),
-        10
+        totalQuestions
       );
       
-      const questionResponses: QuizQuestionResponse[] = adaptiveQuestions.map(q => ({
-        id: q.id,
-        questionId: q.questionId,
-        chapter: q.chapter,
-        question: q.question,
-        difficulty: q.difficulty,
-        choices: q.choices
-      }));
+      // Persist AI-generated questions to storage so they can be answered
+      const persistedQuestions: QuizQuestionResponse[] = [];
       
-      res.json({ questions: questionResponses });
+      for (const adaptiveQuestion of adaptiveQuestions) {
+        // Check if this is an AI-generated question (synthetic ID) or existing question
+        if (adaptiveQuestion.id.startsWith('ai-')) {
+          // This is an AI-generated question - persist it to storage
+          const insertData = {
+            questionId: adaptiveQuestion.questionId,
+            chapter: adaptiveQuestion.chapter,
+            question: adaptiveQuestion.question,
+            difficulty: adaptiveQuestion.difficulty,
+            choices: adaptiveQuestion.choices,
+            correctAnswer: adaptiveQuestion.correctAnswer
+          };
+          
+          const persistedQuestion = await storage.createQuestion(insertData);
+          
+          persistedQuestions.push({
+            id: persistedQuestion.id,
+            questionId: persistedQuestion.questionId,
+            chapter: persistedQuestion.chapter,
+            question: persistedQuestion.question,
+            difficulty: persistedQuestion.difficulty,
+            choices: persistedQuestion.choices
+          });
+        } else {
+          // This is an existing question from fallback - use as-is
+          persistedQuestions.push({
+            id: adaptiveQuestion.id,
+            questionId: adaptiveQuestion.questionId,
+            chapter: adaptiveQuestion.chapter,
+            question: adaptiveQuestion.question,
+            difficulty: adaptiveQuestion.difficulty,
+            choices: adaptiveQuestion.choices
+          });
+        }
+      }
+      
+      res.json({ 
+        sessionId: session.id,
+        questions: persistedQuestions 
+      });
     } catch (error: any) {
       res.status(500).json({ 
         message: "Failed to generate adaptive quiz", 
